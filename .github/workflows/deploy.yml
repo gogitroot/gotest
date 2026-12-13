@@ -1,0 +1,148 @@
+
+name: Go Backend CI/CD
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. 拉取代码
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 2. 安装 Go（只安装在 GitHub Runner）
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # 3. 下载依赖
+      - name: Download dependencies
+        run: go mod download
+
+      # 4. 单元测试
+      - name: Run tests
+        run: go test ./...
+
+      # 5. Linux 交叉编译
+      - name: Build Linux Binary
+        run: |
+          mkdir -p dist
+
+          CGO_ENABLED=0 \
+          GOOS=linux \
+          GOARCH=amd64 \
+          go build \
+            -trimpath \
+            -ldflags="-s -w" \
+            -o dist/go-server \
+            ./
+
+      # 6. 压缩构建产物
+      - name: Package
+        run: |
+          tar -czf go-server.tar.gz -C dist go-server
+
+      # 7. SSH 配置
+      - name: Setup SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          # 生产环境应使用预先核验的服务器 Host Key
+          printf '%s\n' "${{ secrets.SERVER_KNOWN_HOSTS }}" \
+            > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/known_hosts
+
+      # 8. 上传压缩包
+      - name: Upload
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+        run: |
+          scp -i ~/.ssh/deploy_key \
+            -P "$SERVER_PORT" \
+            go-server.tar.gz \
+            "$SERVER_USER@$SERVER_HOST:/tmp/go-server-${GITHUB_SHA}.tar.gz"
+
+      # 9. 部署和重启
+      - name: Deploy
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+          RELEASE_ID: ${{ github.sha }}
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -p "$SERVER_PORT" \
+            "$SERVER_USER@$SERVER_HOST" \
+            "RELEASE_ID='$RELEASE_ID' bash -s" <<'REMOTE'
+
+          set -eu
+
+          APP=/opt/go-server
+          RELEASE="$APP/releases/$RELEASE_ID"
+          ARCHIVE="/tmp/go-server-$RELEASE_ID.tar.gz"
+
+          mkdir -p "$RELEASE"
+
+          tar -xzf "$ARCHIVE" -C "$RELEASE"
+          chmod 755 "$RELEASE/go-server"
+
+          rm -f "$ARCHIVE"
+
+          OLD=$(readlink "$APP/current" || true)
+
+          ln -s "$RELEASE" "$APP/current.new"
+          mv -Tf "$APP/current.new" "$APP/current"
+
+          rollback() {
+            echo "Deployment failed, rolling back"
+
+            if [ -n "$OLD" ]; then
+              ln -s "$OLD" "$APP/rollback"
+              mv -Tf "$APP/rollback" "$APP/current"
+              sudo -n systemctl restart go-server
+            fi
+          }
+
+          if ! sudo -n systemctl restart go-server; then
+            rollback
+            exit 1
+          fi
+
+          # 等待服务健康检查
+          for i in $(seq 1 15); do
+            if curl -fsS http:/120.78.197.122:8080/health; then
+              echo "Deployment successful"
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          rollback
+          exit 1
+
+          REMOTE
