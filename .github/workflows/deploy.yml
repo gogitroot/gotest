@@ -4,7 +4,7 @@ name: Go Backend CI/CD
 on:
   push:
     branches:
-      - main
+      - master
 
 permissions:
   contents: read
