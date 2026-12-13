@@ -6,38 +6,56 @@ on:
     branches:
       - master
 
+  # 支持 GitHub Actions 页面手动触发
+  workflow_dispatch:
+
 permissions:
   contents: read
 
+# 防止多个部署同时修改生产服务器
 concurrency:
   group: production-deploy
   cancel-in-progress: false
 
 jobs:
   build-and-deploy:
+    name: Build and Deploy
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
+
+      # =====================================
       # 1. 拉取代码
+      # =====================================
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 2. 安装 Go（只安装在 GitHub Runner）
+      # =====================================
+      # 2. 安装 Go
+      # 只在 GitHub Runner 安装
+      # =====================================
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
+      # =====================================
       # 3. 下载依赖
+      # =====================================
       - name: Download dependencies
         run: go mod download
 
+      # =====================================
       # 4. 单元测试
+      # =====================================
       - name: Run tests
-        run: go test ./...
+        run: go test -timeout 5m ./...
 
-      # 5. Linux 交叉编译
+      # =====================================
+      # 5. Linux AMD64 交叉编译
+      # =====================================
       - name: Build Linux Binary
         run: |
           mkdir -p dist
@@ -51,98 +69,225 @@ jobs:
             -o dist/go-server \
             ./
 
-      # 6. 压缩构建产物
+          chmod 755 dist/go-server
+
+          file dist/go-server
+
+      # =====================================
+      # 6. 打包
+      # =====================================
       - name: Package
         run: |
           tar -czf go-server.tar.gz -C dist go-server
+          sha256sum go-server.tar.gz
 
-      # 7. SSH 配置
+      # =====================================
+      # 7. 配置 SSH
+      # =====================================
       - name: Setup SSH
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
         run: |
+          set -euo pipefail
+
+          test -n "$SSH_PRIVATE_KEY"
+          test -n "$SERVER_KNOWN_HOSTS"
+
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
 
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$SSH_PRIVATE_KEY" \
+            > ~/.ssh/deploy_key
+
           chmod 600 ~/.ssh/deploy_key
 
-          # 生产环境应使用预先核验的服务器 Host Key
-          printf '%s\n' "${{ secrets.SERVER_KNOWN_HOSTS }}" \
+          printf '%s\n' "$SERVER_KNOWN_HOSTS" \
             > ~/.ssh/known_hosts
 
           chmod 600 ~/.ssh/known_hosts
 
-      # 8. 上传压缩包
+      # =====================================
+      # 8. 上传程序
+      # =====================================
       - name: Upload
         env:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
           SERVER_USER: ${{ secrets.SERVER_USER }}
           SERVER_PORT: ${{ secrets.SERVER_PORT }}
         run: |
-          scp -i ~/.ssh/deploy_key \
-            -P "$SERVER_PORT" \
-            go-server.tar.gz \
-            "$SERVER_USER@$SERVER_HOST:/tmp/go-server-${GITHUB_SHA}.tar.gz"
+          set -euo pipefail
 
-      # 9. 部署和重启
+          : "${SERVER_HOST:?Missing SERVER_HOST}"
+          : "${SERVER_USER:?Missing SERVER_USER}"
+
+          SERVER_PORT="${SERVER_PORT:-22}"
+
+          scp \
+            -i ~/.ssh/deploy_key \
+            -P "$SERVER_PORT" \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=10 \
+            go-server.tar.gz \
+            "$SERVER_USER@$SERVER_HOST:/tmp/go-server-${GITHUB_SHA}-${GITHUB_RUN_ID}.tar.gz"
+
+      # =====================================
+      # 9. 部署、重启、健康检查、回滚
+      # =====================================
       - name: Deploy
         env:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
           SERVER_USER: ${{ secrets.SERVER_USER }}
           SERVER_PORT: ${{ secrets.SERVER_PORT }}
-          RELEASE_ID: ${{ github.sha }}
+
+          # 使用 SHA + Run ID，避免重复部署产生版本冲突
+          RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}
         run: |
-          ssh -i ~/.ssh/deploy_key \
+          set -euo pipefail
+
+          SERVER_PORT="${SERVER_PORT:-22}"
+
+          ssh \
+            -i ~/.ssh/deploy_key \
             -p "$SERVER_PORT" \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=10 \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
             "$SERVER_USER@$SERVER_HOST" \
             "RELEASE_ID='$RELEASE_ID' bash -s" <<'REMOTE'
 
-          set -eu
+          set -Eeuo pipefail
 
-          APP=/opt/go-server
+          APP="/opt/go-server"
+          RELEASE_ID="${RELEASE_ID:?Missing RELEASE_ID}"
           RELEASE="$APP/releases/$RELEASE_ID"
+          STAGING="$APP/releases/.${RELEASE_ID}.tmp"
           ARCHIVE="/tmp/go-server-$RELEASE_ID.tar.gz"
 
-          mkdir -p "$RELEASE"
+          echo "================================"
+          echo "Starting deployment"
+          echo "Release: $RELEASE_ID"
+          echo "================================"
 
-          tar -xzf "$ARCHIVE" -C "$RELEASE"
-          chmod 755 "$RELEASE/go-server"
+          # 检查部署文件
+          test -f "$ARCHIVE"
 
-          rm -f "$ARCHIVE"
+          mkdir -p "$APP/releases"
 
-          OLD=$(readlink "$APP/current" || true)
+          # 创建临时目录
+          rm -rf "$STAGING"
+          mkdir -p "$STAGING"
 
+          # 解压新程序
+          tar -xzf "$ARCHIVE" -C "$STAGING"
+
+          test -f "$STAGING/go-server"
+          chmod 755 "$STAGING/go-server"
+
+          # 发布不可变版本目录
+          rm -rf "$RELEASE"
+          mv "$STAGING" "$RELEASE"
+
+          # 记录旧版本
+          OLD=$(readlink -f "$APP/current" 2>/dev/null || true)
+
+          # 创建新版本软链接
           ln -s "$RELEASE" "$APP/current.new"
+
+          # 原子切换版本
           mv -Tf "$APP/current.new" "$APP/current"
 
+          # 回滚函数
           rollback() {
-            echo "Deployment failed, rolling back"
+            echo "================================"
+            echo "Deployment failed!"
+            echo "Rolling back..."
+            echo "================================"
 
-            if [ -n "$OLD" ]; then
-              ln -s "$OLD" "$APP/rollback"
-              mv -Tf "$APP/rollback" "$APP/current"
+            if [ -n "$OLD" ] && [ -x "$OLD/go-server" ]; then
+              ln -s "$OLD" "$APP/rollback.new"
+              mv -Tf "$APP/rollback.new" "$APP/current"
+
               sudo -n systemctl restart go-server
+              echo "Rollback restored: $OLD"
+            else
+              # 首次部署失败，没有旧版本可恢复
+              sudo -n systemctl stop go-server || true
+              rm -f "$APP/current"
+              echo "No previous release available"
             fi
           }
 
+          # 重启 Go 服务
           if ! sudo -n systemctl restart go-server; then
             rollback
             exit 1
           fi
 
-          # 等待服务健康检查
+          # 检查服务状态及 HTTP 健康状态
+          HEALTH_URL="http://127.0.0.1:8080/health"
+
           for i in $(seq 1 15); do
-            if curl -fsS http:/120.78.197.122:8080/health; then
-              echo "Deployment successful"
+
+            if systemctl is-active --quiet go-server \
+              && curl --connect-timeout 2 \
+                --max-time 3 \
+                --fail \
+                --silent \
+                "$HEALTH_URL" > /dev/null; then
+
+              echo "================================"
+              echo "Deployment successful!"
+              echo "Release: $RELEASE_ID"
+              echo "================================"
+
+              rm -f "$ARCHIVE"
+
+              # 保留最近 5 个版本
+              find "$APP/releases" \
+                -mindepth 1 \
+                -maxdepth 1 \
+                -type d \
+                ! -name '.*' \
+                -printf '%T@ %p\n' \
+                | sort -nr \
+                | awk 'NR > 5 {print $2}' \
+                | while IFS= read -r dir; do
+                    [ -n "$dir" ] && rm -rf -- "$dir"
+                  done
+
               exit 0
             fi
 
+            echo "Waiting for service... ($i/15)"
             sleep 2
           done
 
+          # 健康检查失败
+          echo "Health check failed!"
+
           rollback
+
           exit 1
 
           REMOTE
+
+      # =====================================
+      # 10. 显示部署结果
+      # =====================================
+      - name: Deployment Summary
+        if: success()
+        run: |
+          echo "## Go Backend Deployment Successful" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Branch: master" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Release: $GITHUB_SHA-$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Build: Linux AMD64" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Deploy: Successful" >> "$GITHUB_STEP_SUMMARY"
